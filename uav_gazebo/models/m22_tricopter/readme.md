@@ -52,3 +52,28 @@ task erb-m22_tricopter:m22_tricopter
 由 `ArduRotorTiltTricopter` 复制而来，不和 tilt_tricopter 共用。相对原插件增加了：
 `<reversible_motors>` 可正反转电机、按 `motor_num`/`servo_num` 实际数量发布话题、
 没有前向测距时只告警、固件尚未输出（PWM 0）时电机停转舵机回中位。
+
+## 瓴控 CAN 关节电机模拟（`<lk_can>`，默认关）
+
+真机两臂的 pitch、roll 舵机换成瓴控 CAN 关节电机（协议《CAN通信协议 V2.4》）后，
+用这个模拟测 ArduPilot 的 `AP_LKJoint` 驱动。代码在 `uav_gazebo_plugin/src/M22LkJointSim.cc`。
+
+- 打开：`model.sdf` 里 `<lk_can><enable>1`，或启动 Gazebo 前设环境变量 `M22_LK_CAN=1`。
+  打开后 4 路倾转关节改由 CAN 指令控制，飞控发来的舵机 PWM 不再使用。
+- 通信：ArduPilot SITL 的虚拟 CAN 是组播 UDP（`239.65.82.<bus>:57732`，`SIM_CAN_TYPE1 1`）。
+  插件加入同一个组，按协议回复 `0x9A/0x9B/0x9C/0x92/0x94/0x93/0x95/0x80/0x81/0x88/0x40/0xA3/0xA4`。
+- 节点：1 右 pitch、2 左 pitch、3 右 roll、4 左 roll，减速比 `ratio` 默认 10（和台架电机一样）。
+- 电机模型：0xA4 的目标经过速度上限（帧里的速度字段和 `max_speed` 取小）和加速度上限 `accel`，
+  得到参考角，再交给原来的关节位置 PID 跟踪。回复里的角度、速度取 Gazebo 关节的真实值。
+  `accel`、`max_speed` 是估的，要用台架电机的阶跃响应标定。
+- 故障注入（环境变量优先于 SDF）：
+
+| 环境变量 | SDF | 含义 |
+|---|---|---|
+| `M22_LK_INIT_TURNS` | `init_turns` | 上电时电机多圈计数偏几整圈（输出端），测飞控的整圈修正 |
+| `M22_LK_DROP` | `drop` | 回复丢包率 0~1，1 相当于电机不在线 |
+| `M22_LK_LOST_MS` | `lost_input_ms` | 丢输入保护：超过这么久没有运动指令就报 0x080 故障 |
+| `M22_LK_ACCEL` | `accel` | 加速度上限，度/秒² |
+
+ArduPilot 端：`CAN_P1_DRIVER 1`、`CAN_D1_PROTOCOL 100`、`LKJ_ID1~4`，见 m22-apm
+`Tools/autotest/default_params/gazebo-m22-lkcan.parm`。

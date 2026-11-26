@@ -44,6 +44,7 @@ typedef SSIZE_T ssize_t;
 #endif
 
 #include "ArduRotorM22Tricopter.hh"
+#include "M22LkJointSim.hh"
 #include <gazebo/common/Assert.hh>
 #include <gazebo/common/Plugin.hh>
 #include <gazebo/msgs/msgs.hh>
@@ -589,6 +590,9 @@ public:
     float motor_speed[MAX_MOTORS];
     float servo1_speed[MAX_MOTORS];
     // float servo2_speed[MAX_MOTORS];
+
+    /// \brief 瓴控 CAN 关节电机模拟（<lk_can>，默认关）
+    M22LkJointSim lk;
 };
 
 /////////////////////////////////////////////////
@@ -838,6 +842,9 @@ void ArduRotorM22Tricopter::Load(physics::ModelPtr _model, sdf::ElementPtr _sdf)
         return;
     }
 
+    // 瓴控 CAN 关节电机模拟：打开后接管对应舵机通道，舵机 PWM 不再使用
+    this->dataPtr->lk.Load(_model, _sdf);
+
     // Missed update count before we declare arduPilotOnline status false
     this->dataPtr->connectionTimeoutMaxCount = _sdf->Get("connectionTimeoutMaxCount", 10).first;
 
@@ -861,6 +868,7 @@ void ArduRotorM22Tricopter::OnUpdate()
         this->UpdateFrontRodContactWrench();
         this->ProcessAdm002Udp();
         this->SendForwardRangefinder();
+        this->dataPtr->lk.Update(curTime.Double());
         this->ReceiveMotorCommand();
         if (this->dataPtr->arduPilotOnline) {
             this->ApplyMotorForces((curTime - this->dataPtr->lastControllerUpdateTime).Double());
@@ -1071,6 +1079,10 @@ void ArduRotorM22Tricopter::ApplyMotorForces(const double _dt)
 
     for (int i = 0; i < this->dataPtr->servo_num; i++) {
         this->dataPtr->servo1_speed[i] = (this->dataPtr->servo1_speed[i] - 1500) / 1000.0f * 135.0f / 57.3f;
+        double lk_rad;
+        if (this->dataPtr->lk.ServoOverride(i, lk_rad)) {
+            this->dataPtr->servo1_speed[i] = float(lk_rad);
+        }
     }
     mav_msgs::Actuators servo_msg;
     servo_msg.angular_velocities.clear();

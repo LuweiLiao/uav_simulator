@@ -171,6 +171,16 @@ prop_motors={
   <reversible_motors>4</reversible_motors>
   <motor_pub>/gazebo/command/prop_speed</motor_pub>
   <servo1_pub>/gazebo/command/tilt1_pos</servo1_pub>
+  <!-- 瓴控 CAN 关节电机模拟（M22LkJointSim）：enable 设 1 或环境变量 M22_LK_CAN=1 打开，
+       打开后 4 路倾转关节改由 SITL 虚拟 CAN（239.65.82.<bus>）上的 0xA4 指令控制，舵机 PWM 不再使用。
+       节点：1 右 pitch、2 左 pitch、3 右 roll、4 左 roll。故障注入见 M22LkJointSim.hh -->
+  <lk_can>
+    <enable>0</enable>
+    <bus>0</bus>
+    <ratio>10</ratio>
+    <accel>3000</accel>
+    <max_speed>1800</max_speed>
+  </lk_can>
   <imuName>m22_tricopter_base::imu_link::imu_sensor</imuName>
   <connectionTimeoutMaxCount>5</connectionTimeoutMaxCount>
 </plugin>
