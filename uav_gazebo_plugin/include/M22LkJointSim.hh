@@ -1,8 +1,14 @@
 /*
  * M22 瓴控 CAN 关节电机模拟（Gazebo 侧）
  *
- * 接 ArduPilot SITL 的组播 UDP 虚拟 CAN（239.65.82.<bus>:57732，包格式见
- * ArduPilot libraries/AP_HAL_SITL/CAN_Multicast.cpp），按《瓴控 CAN通信协议 V2.4》回复：
+ * 接 ArduPilot SITL 的虚拟 CAN，按《瓴控 CAN通信协议 V2.4》回复。两种传输，和 SITL 的
+ * SIM_CAN_TYPEn 对应，两边必须一致：
+ *   transport=socketcan（默认，SIM_CAN_TYPEn 2）：Linux SocketCAN 接口 vcan<bus>，要先建好
+ *     （sudo ip link add dev vcan0 type vcan && sudo ip link set vcan0 up），可用 candump 看总线
+ *   transport=mcast（SIM_CAN_TYPEn 1）：组播 UDP 239.65.82.<bus>:57732，包格式见
+ *     ArduPilot libraries/AP_HAL_SITL/CAN_Multicast.cpp
+ * 环境变量 M22_LK_TRANSPORT=socketcan/mcast 优先于 SDF。
+ * 回复的命令：
  * 0x9A/0x9B 状态 1、0x9C 状态 2、0x92 多圈、0x94 单圈、0x95 设零、0x80/0x81/0x88、
  * 0x40 读参数（减速比等）、0xA3/0xA4 多圈位置。
  *
@@ -61,6 +67,10 @@ private:
     };
 
     bool OpenSockets();
+    bool OpenSocketCan();
+    bool OpenMcast();
+    bool RecvFrame(uint32_t &id, uint8_t d[8]);
+    void SendFrame(uint32_t id, const uint8_t d[8]);
     void HandleFrame(uint32_t id, const uint8_t *d, double sim_time);
     void Reply(const Joint &j, const uint8_t d[8]);
     void State1(const Joint &j, uint8_t cmd, uint8_t out[8]) const;
@@ -77,6 +87,8 @@ private:
     double lost_input_ms_ = 0.0;
     std::vector<Joint> joints_;
 
+    bool socketcan_ = true;         // true: SocketCAN vcan<bus>；false: 组播 UDP
+    int can_fd_ = -1;
     int rx_fd_ = -1;
     int tx_fd_ = -1;
     uint16_t tx_port_ = 0;

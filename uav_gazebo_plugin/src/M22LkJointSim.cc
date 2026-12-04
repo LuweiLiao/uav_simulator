@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/can.h>
+#include <net/if.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -96,6 +99,9 @@ M22LkJointSim::~M22LkJointSim()
     if (tx_fd_ >= 0) {
         close(tx_fd_);
     }
+    if (can_fd_ >= 0) {
+        close(can_fd_);
+    }
 }
 
 void M22LkJointSim::Load(physics::ModelPtr model, sdf::ElementPtr sdf)
@@ -110,6 +116,19 @@ void M22LkJointSim::Load(physics::ModelPtr model, sdf::ElementPtr sdf)
         return;
     }
     bus_ = int(get("bus", 0.0));
+    {
+        std::string tr = (cfg && cfg->HasElement("transport")) ? cfg->Get<std::string>("transport") : "socketcan";
+        const char *env = std::getenv("M22_LK_TRANSPORT");
+        if (env != nullptr && *env != '\0') {
+            tr = env;
+        }
+        if (tr != "socketcan" && tr != "mcast") {
+            gzerr << "[M22 LK] unknown transport '" << tr << "', use socketcan or mcast\n";
+            enabled_ = false;
+            return;
+        }
+        socketcan_ = (tr == "socketcan");
+    }
     accel_ = EnvOr("M22_LK_ACCEL", get("accel", accel_));
     max_speed_ = get("max_speed", max_speed_);
     iq_per_nm_ = get("iq_per_nm", iq_per_nm_);
@@ -156,16 +175,52 @@ void M22LkJointSim::Load(physics::ModelPtr model, sdf::ElementPtr sdf)
         }
     }
     if (!OpenSockets()) {
-        gzerr << "[M22 LK] failed to open CAN multicast sockets, LK emulation disabled\n";
+        gzerr << "[M22 LK] failed to open " << (socketcan_ ? "SocketCAN vcan" : "CAN multicast bus ") << bus_
+              << ", LK emulation disabled\n";
         enabled_ = false;
         return;
     }
-    gzmsg << "[M22 LK] enabled: bus " << bus_ << ", " << joints_.size() << " joints, R=" << ratio
+    gzmsg << "[M22 LK] enabled: " << (socketcan_ ? "socketcan vcan" : "mcast bus ") << bus_ << ", "
+          << joints_.size() << " joints, R=" << ratio
           << ", accel " << accel_ << " deg/s^2, init_turns " << init_turns << ", drop " << drop_
           << ", lost_input " << lost_input_ms_ << " ms\n";
 }
 
 bool M22LkJointSim::OpenSockets()
+{
+    return socketcan_ ? OpenSocketCan() : OpenMcast();
+}
+
+bool M22LkJointSim::OpenSocketCan()
+{
+    // 和 ArduPilot SITL CAN_SocketCAN 一样：原始套接字绑定 vcan<bus>。
+    // 内核默认不把本套接字发出的帧送回给自己（CAN_RAW_RECV_OWN_MSGS=0），不用另外过滤
+    can_fd_ = socket(PF_CAN, SOCK_RAW | SOCK_NONBLOCK, CAN_RAW);
+    if (can_fd_ < 0) {
+        return false;
+    }
+    struct ifreq ifr {};
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "vcan%d", bus_);
+    if (ioctl(can_fd_, SIOCGIFINDEX, &ifr) == -1) {
+        gzerr << "[M22 LK] no SocketCAN interface " << ifr.ifr_name
+              << " (sudo ip link add dev " << ifr.ifr_name << " type vcan && sudo ip link set "
+              << ifr.ifr_name << " up)\n";
+        close(can_fd_);
+        can_fd_ = -1;
+        return false;
+    }
+    struct sockaddr_can addr {};
+    addr.can_family = AF_CAN;
+    addr.can_ifindex = ifr.ifr_ifindex;
+    if (bind(can_fd_, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(can_fd_);
+        can_fd_ = -1;
+        return false;
+    }
+    return true;
+}
+
+bool M22LkJointSim::OpenMcast()
 {
     char addr[32];
     snprintf(addr, sizeof(addr), "239.65.82.%d", bus_);
@@ -241,30 +296,11 @@ void M22LkJointSim::Update(double sim_time)
         return;
     }
     // 收包
-    uint8_t buf[128];
-    while (true) {
-        struct sockaddr_in src {};
-        socklen_t slen = sizeof(src);
-        const ssize_t n = recvfrom(rx_fd_, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&src, &slen);
-        if (n < 0) {
-            break;
-        }
-        if (ntohs(src.sin_port) == tx_port_ || n < 10) {
-            continue;
-        }
-        uint16_t magic, crc;
-        uint32_t id;
-        memcpy(&magic, buf, 2);
-        memcpy(&crc, buf + 2, 2);
-        memcpy(&id, buf + 6, 4);
-        if (magic != kMcastMagic || crc != Crc16Ccitt(buf + 4, size_t(n) - 4, 0xFFFF)) {
-            continue;
-        }
-        if ((id & (kFlagEFF | kFlagRTR | kFlagERR)) != 0 || n - 10 != 8) {
-            continue;
-        }
+    uint32_t id;
+    uint8_t data[8];
+    while (RecvFrame(id, data)) {
         rx_count_++;
-        HandleFrame(id & 0x7FF, buf + 10, sim_time);
+        HandleFrame(id, data, sim_time);
     }
 
     // 推进参考角
@@ -325,19 +361,78 @@ void M22LkJointSim::State2(const Joint &j, uint8_t cmd, uint8_t out[8]) const
     PutU16(out + 6, uint16_t(uint32_t(single / range * 65536.0) & 0xFFFF));
 }
 
-void M22LkJointSim::Reply(const Joint &j, const uint8_t d[8])
+// 收一帧 11 位标准数据帧、DLC 8；没有就返回 false。扩展帧、远程帧、错误帧和其他长度直接丢掉
+bool M22LkJointSim::RecvFrame(uint32_t &id, uint8_t d[8])
 {
-    if (drop_ > 0.0 && std::uniform_real_distribution<double>(0.0, 1.0)(rng_) < drop_) {
+    while (true) {
+        if (socketcan_) {
+            struct can_frame f;
+            const ssize_t n = read(can_fd_, &f, sizeof(f));
+            if (n != ssize_t(sizeof(f))) {
+                return false;
+            }
+            if ((f.can_id & (CAN_EFF_FLAG | CAN_RTR_FLAG | CAN_ERR_FLAG)) != 0 || f.can_dlc != 8) {
+                continue;
+            }
+            id = f.can_id & CAN_SFF_MASK;
+            memcpy(d, f.data, 8);
+            return true;
+        }
+        uint8_t buf[128];
+        struct sockaddr_in src {};
+        socklen_t slen = sizeof(src);
+        const ssize_t n = recvfrom(rx_fd_, buf, sizeof(buf), MSG_DONTWAIT, (struct sockaddr *)&src, &slen);
+        if (n < 0) {
+            return false;
+        }
+        if (ntohs(src.sin_port) == tx_port_ || n < 10) {
+            continue;
+        }
+        uint16_t magic, crc;
+        uint32_t fid;
+        memcpy(&magic, buf, 2);
+        memcpy(&crc, buf + 2, 2);
+        memcpy(&fid, buf + 6, 4);
+        if (magic != kMcastMagic || crc != Crc16Ccitt(buf + 4, size_t(n) - 4, 0xFFFF)) {
+            continue;
+        }
+        if ((fid & (kFlagEFF | kFlagRTR | kFlagERR)) != 0 || n - 10 != 8) {
+            continue;
+        }
+        id = fid & 0x7FF;
+        memcpy(d, buf + 10, 8);
+        return true;
+    }
+}
+
+void M22LkJointSim::SendFrame(uint32_t id, const uint8_t d[8])
+{
+    if (socketcan_) {
+        struct can_frame f {};
+        f.can_id = id & CAN_SFF_MASK;
+        f.can_dlc = 8;
+        memcpy(f.data, d, 8);
+        if (write(can_fd_, &f, sizeof(f)) == ssize_t(sizeof(f))) {
+            tx_count_++;
+        }
         return;
     }
     uint8_t pkt[18] {};
     PutU16(pkt, kMcastMagic);
     PutU16(pkt + 4, 0);                               // flags
-    PutU32(pkt + 6, uint32_t(0x140 + j.node));        // 回复 ID 和请求相同
+    PutU32(pkt + 6, id);
     memcpy(pkt + 10, d, 8);
     PutU16(pkt + 2, Crc16Ccitt(pkt + 4, 14, 0xFFFF));
     sendto(tx_fd_, pkt, sizeof(pkt), 0, (struct sockaddr *)&group_, sizeof(group_));
     tx_count_++;
+}
+
+void M22LkJointSim::Reply(const Joint &j, const uint8_t d[8])
+{
+    if (drop_ > 0.0 && std::uniform_real_distribution<double>(0.0, 1.0)(rng_) < drop_) {
+        return;
+    }
+    SendFrame(uint32_t(0x140 + j.node), d);           // 回复 ID 和请求相同
 }
 
 void M22LkJointSim::HandleFrame(uint32_t id, const uint8_t *d, double sim_time)
