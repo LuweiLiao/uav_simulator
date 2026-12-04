@@ -14,6 +14,7 @@
  * limitations under the License.
  *
  */
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
@@ -460,6 +461,15 @@ public:
     /// \brief Ardupilot port for sender socket
 public:
     uint16_t fdm_port_out;
+
+    /// \brief true while SITL talks the official JSON interface (--model JSON),
+    /// false for the legacy binary gazebo packet (--model gazebo, removed upstream 2026-10)
+public:
+    bool jsonMode = false;
+
+    /// \brief source address of the last JSON servo packet, sensor data goes back there
+public:
+    struct sockaddr_in jsonPeer {};
 
     /// \brief Pointer to an IMU sensor
 public:
@@ -1104,7 +1114,6 @@ void ArduRotorM22Tricopter::ReceiveMotorCommand()
     // Once ArduPilot presence is detected, it takes this many
     // missed receives before declaring the FCS offline.
 
-    M22ServoPacket pkt;
     uint32_t    waitMs;
     if (this->dataPtr->arduPilotOnline) {
         // increase timeout for receive once we detect a packet from
@@ -1114,24 +1123,69 @@ void ArduRotorM22Tricopter::ReceiveMotorCommand()
         // Otherwise skip quickly and do not set control force.
         waitMs = 1;
     }
-    ssize_t recvSize = this->dataPtr->socket_in.Recv(&pkt, sizeof(M22ServoPacket), waitMs);
+
+    // SITL 发来的舵机包有两种格式，按包头和长度自动识别，SDF 里不用配置：
+    //   JSON 接口（官方，--model JSON，libraries/SITL/SIM_JSON.h）：uint16 magic 18458（16 路）
+    //     或 29569（32 路）、uint16 frame_rate、uint32 frame_count、uint16 pwm[16/32]。
+    //     回复是一行 JSON 文本，发回这个包的来源地址（SITL 那边的套接字没有固定端口）
+    //   旧 gazebo 接口（--model gazebo，官方 2026-10 已删）：float motor_speed[16] = (pwm-1000)/1000，
+    //     回复是二进制 M22FdmPacket，发到 fdm_port_out
+    uint8_t            buf[128];
+    struct sockaddr_in src {};
+    ssize_t recvSize = this->dataPtr->socket_in.RecvFrom(buf, sizeof(buf), src, waitMs);
 
     // Drain the socket in the case we're backed up
-    int         counter = 0;
-    M22ServoPacket last_pkt;
+    int                counter = 0;
+    uint8_t            last_buf[128];
+    struct sockaddr_in last_src {};
     while (true) {
-        // last_pkt = pkt;
-        const ssize_t recvSize_last = this->dataPtr->socket_in.Recv(&last_pkt, sizeof(M22ServoPacket), 0ul);
+        const ssize_t recvSize_last = this->dataPtr->socket_in.RecvFrom(last_buf, sizeof(last_buf), last_src, 0ul);
         if (recvSize_last == -1) {
             break;
         }
         counter++;
-        pkt      = last_pkt;
+        memcpy(buf, last_buf, sizeof(buf));
+        src      = last_src;
         recvSize = recvSize_last;
     }
     if (counter > 0) {
         gzdbg << "[" << this->dataPtr->modelName << "] "
               << "Drained n packets: " << counter << std::endl;
+    }
+
+    // 统一换成旧格式的 float 指令 (pwm-1000)/1000：PWM 0（固件还没输出）对应 -1，下面按 <= -0.999 处理
+    M22ServoPacket pkt;
+    if (recvSize > 0) {
+        uint16_t magic = 0;
+        if (recvSize >= 8) {
+            memcpy(&magic, buf, sizeof(magic));
+        }
+        int njson = 0;
+        if (magic == 18458 && recvSize == ssize_t(8 + 2 * 16)) {
+            njson = 16;
+        } else if (magic == 29569 && recvSize == ssize_t(8 + 2 * 32)) {
+            njson = 32;
+        }
+        if (njson > 0) {
+            const int n = std::min(njson, MAX_MOTORS);
+            for (int i = 0; i < n; i++) {
+                uint16_t pwm;
+                memcpy(&pwm, buf + 8 + 2 * i, sizeof(pwm));
+                pkt.motorSpeed[i] = (float(pwm) - 1000.0f) / 1000.0f;
+            }
+            if (!this->dataPtr->jsonMode) {
+                gzmsg << "[" << this->dataPtr->modelName << "] SITL JSON interface\n";
+            }
+            this->dataPtr->jsonMode = true;
+            this->dataPtr->jsonPeer = src;
+            recvSize                = ssize_t(sizeof(pkt.motorSpeed[0]) * n);
+        } else {
+            memcpy(pkt.motorSpeed, buf, std::min(size_t(recvSize), sizeof(pkt.motorSpeed)));
+            if (this->dataPtr->jsonMode) {
+                gzmsg << "[" << this->dataPtr->modelName << "] SITL legacy gazebo interface\n";
+            }
+            this->dataPtr->jsonMode = false;
+        }
     }
 
     if (recvSize == -1) {
@@ -1313,5 +1367,27 @@ void ArduRotorM22Tricopter::SendState() const
   // airspeed :     wind = Vector3(environment.wind.x, environment.wind.y, environment.wind.z)
    // pkt.airspeed = (pkt.velocity - wind).length()
 */
+    if (this->dataPtr->jsonMode) {
+        // SIM_JSON 的必需字段：timestamp、imu.gyro、imu.accel_body、velocity，外加 quaternion。
+        // 坐标和旧包一样：position/velocity NED，quaternion 是 NED 到机体（w,x,y,z），imu 在机体 FRD。
+        // 前后各加换行：SITL 用换行分帧，要看到前一个换行才解析
+        char      json[1024];
+        const int n = snprintf(json, sizeof(json),
+            "\n{\"timestamp\":%.9f,"
+            "\"imu\":{\"gyro\":[%.9g,%.9g,%.9g],\"accel_body\":[%.9g,%.9g,%.9g]},"
+            "\"position\":[%.9g,%.9g,%.9g],"
+            "\"quaternion\":[%.9g,%.9g,%.9g,%.9g],"
+            "\"velocity\":[%.9g,%.9g,%.9g]}\n",
+            pkt.timestamp,
+            pkt.imuAngularVelocityRPY[0], pkt.imuAngularVelocityRPY[1], pkt.imuAngularVelocityRPY[2],
+            pkt.imuLinearAccelerationXYZ[0], pkt.imuLinearAccelerationXYZ[1], pkt.imuLinearAccelerationXYZ[2],
+            pkt.positionXYZ[0], pkt.positionXYZ[1], pkt.positionXYZ[2],
+            pkt.imuOrientationQuat[0], pkt.imuOrientationQuat[1], pkt.imuOrientationQuat[2], pkt.imuOrientationQuat[3],
+            pkt.velocityXYZ[0], pkt.velocityXYZ[1], pkt.velocityXYZ[2]);
+        if (n > 0 && n < int(sizeof(json))) {
+            this->dataPtr->socket_in.SendTo(json, size_t(n), this->dataPtr->jsonPeer);
+        }
+        return;
+    }
     this->dataPtr->socket_out.Send(&pkt, sizeof(pkt));
 }
